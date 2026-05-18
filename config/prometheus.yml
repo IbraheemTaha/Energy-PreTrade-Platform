@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
+  - job_name: scraper
+    static_configs:
+      - targets: ["scraper:9101"]
+
+  - job_name: processor
+    static_configs:
+      - targets: ["processor:9102"]
+
+  - job_name: analyzer
+    static_configs:
+      - targets: ["analyzer:9103"]
+
+  - job_name: redpanda
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["redpanda:9644"]

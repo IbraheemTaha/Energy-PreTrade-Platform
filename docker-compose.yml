@@ -1,0 +1,216 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: energy-timescaledb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-energy_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-energy_password}
+      POSTGRES_DB: ${POSTGRES_DB:-energy_db}
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    networks:
+      - energy_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-energy_user} -d ${POSTGRES_DB:-energy_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redpanda:
+    image: redpandadata/redpanda:v24.3.1
+    container_name: energy-redpanda
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - 512M
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:9092,OUTSIDE://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - PLAINTEXT://redpanda:9092,OUTSIDE://localhost:19092
+      - --rpc-addr
+      - 0.0.0.0:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+    ports:
+      - "${REDPANDA_KAFKA_PORT:-19092}:19092"
+      - "${REDPANDA_ADMIN_PORT:-9644}:9644"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    networks:
+      - energy_network
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy|true' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    container_name: energy-qdrant
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - energy_network
+    restart: unless-stopped
+
+  scraper:
+    build: ./services/scraper
+    container_name: energy-scraper
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      RAW_TOPIC: ${RAW_TOPIC:-raw.marketdata}
+      SCRAPE_INTERVAL_SECONDS: ${SCRAPE_INTERVAL_SECONDS:-20}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      METRICS_PORT: 9101
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - energy_network
+    restart: unless-stopped
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+
+  processor:
+    build: ./services/processor
+    container_name: energy-processor
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      RAW_TOPIC: ${RAW_TOPIC:-raw.marketdata}
+      CLEAN_TOPIC: ${CLEAN_TOPIC:-clean.marketdata}
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-energy_user}:${POSTGRES_PASSWORD:-energy_password}@timescaledb:5432/${POSTGRES_DB:-energy_db}
+      QDRANT_URL: http://qdrant:6333
+      METRICS_PORT: 9102
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    networks:
+      - energy_network
+    restart: unless-stopped
+
+  analyzer:
+    build: ./services/analyzer
+    container_name: energy-analyzer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      SIGNAL_TOPIC: ${SIGNAL_TOPIC:-trading.signals}
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-energy_user}:${POSTGRES_PASSWORD:-energy_password}@timescaledb:5432/${POSTGRES_DB:-energy_db}
+      ANALYSIS_INTERVAL_SECONDS: ${ANALYSIS_INTERVAL_SECONDS:-30}
+      METRICS_PORT: 9103
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    networks:
+      - energy_network
+    restart: unless-stopped
+
+  api:
+    build: ./services/api
+    container_name: energy-api
+    environment:
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-energy_user}:${POSTGRES_PASSWORD:-energy_password}@timescaledb:5432/${POSTGRES_DB:-energy_db}
+      QDRANT_URL: http://qdrant:6333
+      API_TITLE: Energy Pre-Trade Data API
+    ports:
+      - "${FASTAPI_PORT:-8000}:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    networks:
+      - energy_network
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  streamlit:
+    build: ./services/streamlit
+    container_name: energy-dashboard
+    environment:
+      API_URL: ${API_URL:-http://api:8000}
+    ports:
+      - "${STREAMLIT_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - energy_network
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    container_name: energy-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    networks:
+      - energy_network
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: energy-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./config/grafana:/etc/grafana/provisioning:ro
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - energy_network
+    restart: unless-stopped
+
+networks:
+  energy_network:
+    driver: bridge
+
+volumes:
+  timescaledb_data:
+  redpanda_data:
+  qdrant_data:
+  prometheus_data:
+  grafana_data:

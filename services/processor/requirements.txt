@@ -1,0 +1,6 @@
+kafka-python-ng>=2.2.3
+psycopg[binary]==3.2.3
+pydantic==2.10.5
+prometheus-client==0.21.1
+qdrant-client==1.12.1
+sentence-transformers==3.3.1
